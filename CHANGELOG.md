@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.1
 
 - Subagents of a session copied or restored from elsewhere no longer show as running: whether an agent is still
   going is read from its transcript's last entry, not the file's modified time.
