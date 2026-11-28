@@ -17,6 +17,7 @@ const activity = require('./activity');
 const RECENT = 100; // agents per session sent to the panel, newest first
 const QUIET = 10 * 60 * 1000; // a running agent with no transcript write for this long is shown as quiet
 const RESUME_SLACK = 15000; // transcript written this long after its completion = the agent was resumed
+const TAIL = 64 * 1024; // of an agent transcript, read for the time of its last entry
 
 const NOTE_RE = /<task-id>([\w-]+)<\/task-id>/g;
 const STATUS_RE = /<status>(\w+)<\/status>/;
@@ -32,7 +33,9 @@ const JOURNAL_DONE = { result: 'completed', completed: 'completed', failed: 'fai
 const bySession = new Map();
 /** agent transcript → { offset, info } for parent agents scanned incrementally */
 const agentScans = new Map();
-/** workflow journal → { offset, mtime, first, done: Map(agentId → status), phase }; journals of runs no longer listed are dropped */
+/** agent transcript → { size, mtime, at }: the time of its last entry, for the file as it was then */
+const lastAtCache = new Map();
+/** workflow journal → { offset, mtime, first, lastAt, done: Map(agentId → status), phase }; journals of runs no longer listed are dropped */
 const journals = new Map();
 /** meta file → { mtime, meta }; agent transcript → first timestamp */
 const metaCache = new Map();
@@ -149,6 +152,8 @@ async function readJournal(file) {
         continue;
       }
       if (!e || typeof e !== 'object') continue;
+      const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) || 0 : 0;
+      if (at > (j.lastAt || 0)) j.lastAt = at;
       // An agent has returned only on a result or a failure; started (again) means it's running.
       if (e.type === 'started') {
         j.phase = e.phase || j.phase;
@@ -158,6 +163,22 @@ async function readJournal(file) {
     j.offset += end;
   }
   return j;
+}
+
+/**
+ * When an agent last wrote: the timestamp of the last entry in its transcript, read from the file's tail and kept
+ * while its size and mtime stay the same; 0 when the tail has none. Not the file's mtime: copying, restoring or
+ * syncing a session's folder (or touch) sets that to now.
+ */
+async function lastAt(file, st) {
+  const c = lastAtCache.get(file);
+  if (c && c.size === st.size && c.mtime === st.mtimeMs) return c.at;
+  const from = Math.max(0, st.size - TAIL);
+  const { text } = st.size > from ? await appended(file, from, st.size) : { text: '' };
+  let at = 0;
+  for (const m of text.matchAll(/"timestamp":"([^"]+)"/g)) at = Date.parse(m[1]) || at;
+  lastAtCache.set(file, { size: st.size, mtime: st.mtimeMs, at });
+  return at;
 }
 
 async function readMeta(file) {
@@ -244,7 +265,7 @@ async function update(sessions, live, now = Date.now()) {
         if (p) parents.set(pid, await scanAgentFile(p.file, p.st.size).catch(() => ({})));
       }
 
-      const agents = raw.map((a) => {
+      const agents = await Promise.all(raw.map(async (a) => {
         const { meta, st } = a;
         // A nested agent's completion goes to its parent agent, or to the session once the parent has finished
         // (e.g. when it was resumed later): the latest of the two counts.
@@ -260,8 +281,20 @@ async function update(sessions, live, now = Date.now()) {
           doneAt = a.metaMtime;
           status = 'stopped';
         }
-        const resumed = doneAt && st.mtimeMs > doneAt + RESUME_SLACK;
-        const alive = !!l && st.mtimeMs >= (l.startedAt || 0) - RESUME_SLACK;
+        // When it last wrote. Its file's mtime first, as a cheap filter: when that's already too old to count as
+        // resumed or alive, nothing more to read. Otherwise the time of its transcript's last entry decides, since a
+        // copied or restored session folder gets a new mtime on every file.
+        const ran = (at) => ({
+          resumed: !!doneAt && at > doneAt + RESUME_SLACK,
+          alive: !!l && at >= (l.startedAt || 0) - RESUME_SLACK,
+        });
+        let wrote = st.mtimeMs;
+        let { resumed, alive } = ran(wrote);
+        if (alive && (!doneAt || resumed)) {
+          const at = await lastAt(a.file, st).catch(() => 0);
+          if (at) ({ resumed, alive } = ran((wrote = Math.min(at, st.mtimeMs))));
+        }
+        a.wrote = wrote;
         let state;
         if (alive && (!doneAt || resumed)) state = 'run';
         else if (doneAt) state = status === 'failed' ? 'failed' : status === 'completed' ? 'done' : 'stopped';
@@ -275,9 +308,9 @@ async function update(sessions, live, now = Date.now()) {
           state,
           start: Math.round(a.start),
           // When it stopped: the completion, or its last transcript write if nothing reported it.
-          end: state === 'run' ? 0 : Math.round(resumed || !doneAt ? st.mtimeMs : doneAt),
+          end: state === 'run' ? 0 : Math.round(resumed || !doneAt ? wrote : doneAt),
         };
-      });
+      }));
       // What the running ones are doing: from their own transcripts, appended bytes only.
       await Promise.all(
         agents.map(async (x, i) => {
@@ -285,13 +318,14 @@ async function update(sessions, live, now = Date.now()) {
           const { st } = raw[i];
           const info = await scanAgentFile(raw[i].file, st.size).catch(() => undefined);
           // Ended on its final reply and quiet since: it's done, even if no completion notice was found.
-          if (info?.act?.last === 'end' && now - st.mtimeMs > RESUME_SLACK) {
-            Object.assign(x, { state: 'done', end: Math.round(st.mtimeMs) });
+          const wrote = raw[i].wrote;
+          if (info?.act?.last === 'end' && now - wrote > RESUME_SLACK) {
+            Object.assign(x, { state: 'done', end: Math.round(wrote) });
             return;
           }
           const line = activity.describe(info?.act, 'busy');
           // Running but silent for a while: say so, it may be stuck (or in one long command).
-          const quiet = now - st.mtimeMs > QUIET ? `Quiet for ${ago(now - st.mtimeMs)}` : '';
+          const quiet = now - wrote > QUIET ? `Quiet for ${ago(now - wrote)}` : '';
           if (line || quiet) x.activity = [quiet, line].filter(Boolean).join(' · ');
         })
       );
@@ -300,7 +334,8 @@ async function update(sessions, live, now = Date.now()) {
         const kids = agents.filter((x) => x.wf === run);
         const launch = s.workflows?.get(run);
         const note = launch && s.agentDone?.get(launch.task);
-        const alive = !!l && j.mtime >= (l.startedAt || 0) - RESUME_SLACK;
+        // Its journal's last entry time when its entries have one (a copied folder resets the mtime), else its mtime.
+        const alive = !!l && (j.lastAt ? Math.min(j.lastAt, j.mtime) : j.mtime) >= (l.startedAt || 0) - RESUME_SLACK;
         let state = 'stopped';
         if (note) state = note.status === 'failed' ? 'failed' : note.status === 'completed' ? 'done' : 'stopped';
         else if (alive || kids.some((x) => x.state === 'run')) state = 'run';
@@ -328,6 +363,7 @@ async function update(sessions, live, now = Date.now()) {
   for (const id of bySession.keys()) if (!wanted.has(id)) bySession.delete(id);
   // Journals of runs of sessions no longer listed, or gone: read again from the start should they come back.
   for (const f of journals.keys()) if (!seenJournals.has(f) && !keptJournal(f)) journals.delete(f);
+  for (const f of lastAtCache.keys()) if (!keptJournal(f)) lastAtCache.delete(f); // under a listed session's folder
 }
 
 /** Compact list for the panel payload; also marks the session as shown, for the next update(). */

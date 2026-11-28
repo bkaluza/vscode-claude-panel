@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Subagents of a session copied or restored from elsewhere no longer show as running: whether an agent is still
+  going is read from its transcript's last entry, not the file's modified time.
+
 ## 0.15.0
 
 - Sessions started with `claude --bg` are listed under the session that started them, marked *Background*; with

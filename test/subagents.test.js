@@ -235,3 +235,50 @@ test('workflow run: at most 100 of its agents, the newest', async () => {
   assert.equal(kids.length, 100);
   assert.ok(!kids.some((x) => ['m000', 'm001', 'm002', 'm003'].includes(x.id))); // the oldest four left out
 });
+
+// A session folder copied (or restored, synced, touched) at 10:40:00 and resumed a moment later: every file's mtime
+// is the copy's, after the entries it holds.
+function copiedAt(dir, hms) {
+  const walk = (d) =>
+    fs.readdirSync(d, { withFileTypes: true }).forEach((e) => {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else fs.utimesSync(p, T(hms) / 1000, T(hms) / 1000);
+    });
+  walk(path.join(dir, SID));
+}
+const RESUMED = () => new Map([[SID, { sessionId: SID, startedAt: T('10:40:01') + 500 }]]);
+
+test('a copied session: agents that finished before the copy are not running, whatever their files\' mtime', async () => {
+  const { dir, sessions } = await setup();
+  copiedAt(dir, '10:40:00');
+  const a = await agentsOf(sessions, RESUMED());
+  assert.deepEqual(Object.values(a).filter((x) => x.state === 'run').map((x) => x.id), []);
+  assert.deepEqual([a.a01done.state, a.a02fail.state, a.a06resumed.state, a.a04run.state], ['done', 'failed', 'done', 'stopped']);
+  assert.equal(a.a01done.end, T('10:05:00')); // its completion, not the copy
+  assert.equal(a.a04run.end, T('10:20:00')); // its last entry, not the copy
+});
+
+test('a copied session: an agent written to after the resume runs again', async () => {
+  const { dir, sessions } = await setup();
+  copiedAt(dir, '10:40:00');
+  const f = path.join(dir, SID, 'subagents', 'agent-a01done.jsonl');
+  fs.appendFileSync(f, JSON.stringify({ isSidechain: true, agentId: 'a01done', type: 'user', message: { role: 'user', content: 'Synthetic: once more' }, timestamp: '2026-03-02T10:40:05.000Z' }) + '\n');
+  fs.utimesSync(f, T('10:40:05') / 1000, T('10:40:05') / 1000);
+  const a = await agentsOf(sessions, RESUMED());
+  assert.equal(a.a01done.state, 'run');
+  assert.equal(a.a02fail.state, 'failed');
+});
+
+test('a copied session: a workflow run is judged by its journal\'s last entry time when entries have one', async () => {
+  const stamped = ['{"type":"note","timestamp":"2026-03-02T10:16:30.000Z"}'];
+  const { dir, sessions } = await setup(addRun('wf_old-006', 'wold6', '10:16:00', {}, stamped));
+  copiedAt(dir, '10:40:00');
+  const a = await agentsOf(sessions, RESUMED());
+  assert.equal(a['wf_old-006'].state, 'stopped');
+  // without times in its journal, its mtime is all there is: as before
+  const { dir: d2, sessions: s2 } = await setup(addRun('wf_bare-007', 'wbare7', '10:16:00', {}));
+  copiedAt(d2, '10:40:00');
+  const b = await agentsOf(s2, RESUMED());
+  assert.equal(b['wf_bare-007'].state, 'run');
+});
